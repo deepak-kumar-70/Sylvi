@@ -1,0 +1,30 @@
+# Sylvi v3 - Multi-Agent AI Life Assistant
+# -----------------------------------------
+# Core (required)
+langchain-groq
+langchain
+python-dotenv
+
+# LLM search - Tier 1 (best)
+langchain-community
+duckduckgo-search
+
+# Web fetching + HTML parsing
+requests
+beautifulsoup4
+
+# Text-to-Speech (primary)
+edge-tts
+pygame
+
+# Text-to-Speech (fallback)
+gtts
+
+# Speech-to-Text (primary - local, free, best accuracy)
+openai-whisper
+sounddevice
+numpy
+
+# Speech-to-Text (fallback - needs internet)
+SpeechRecognition
+pyaudio
