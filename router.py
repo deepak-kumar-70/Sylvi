@@ -29,6 +29,9 @@ from file_manager import FileManager
 from daily_agent import DailyAgent
 from voice_out import VoiceOut
 from voice_in import VoiceIn
+from music_agent import MusicAgent
+from system_agent import SystemAgent, APP_DB, DEV_PRESETS, VSCODE_EXTS
+from vscode_agent import VSCodeAgent
 import ui
 
 
@@ -81,6 +84,12 @@ class Router:
         self.roleplay_active = False
         self.roleplay_scenario = ""
         self.roleplay_history  : List = []
+
+        # v4 agents
+        self.music  = MusicAgent()
+        self.system = SystemAgent()
+        self.vscode = VSCodeAgent()
+        self.vscode.start_server(brain)   # start AI server on port 8765
 
     # -------------------------------------------------------------- #
     #  MAIN ENTRY                                                      #
@@ -169,6 +178,53 @@ class Router:
             return self._cmd_speed(cmd[7:].strip())
         if low.startswith("/setvoice "):
             return self._cmd_setvoice(cmd[10:].strip())
+
+        # ---- music ------------------------------------------------ #
+        if low.startswith("/play "):
+            return self._cmd_play(cmd[6:].strip())
+        if low.startswith("/queue"):
+            return self._cmd_queue(cmd)
+        if low in ("/next", "/skip"):
+            return _r(said=self.music.next_track(), agent="music")
+        if low == "/pause":
+            return _r(said=self.music.pause(), agent="music")
+        if low in ("/resume", "/unpause"):
+            return _r(said=self.music.resume(), agent="music")
+        if low == "/stop":
+            return _r(said=self.music.stop(), agent="music")
+        if low == "/nowplaying":
+            return _r(said=self.music.now_playing(), agent="music")
+        if low.startswith("/volume "):
+            try:
+                return _r(said=self.music.set_volume(int(cmd[8:].strip())), agent="music")
+            except ValueError:
+                return _r(said="Usage: /volume 0-100")
+
+        # ---- system ----------------------------------------------- #
+        if low.startswith("/install "):
+            return self._cmd_install(cmd[9:].strip())
+        if low.startswith("/open "):
+            return self._cmd_open(cmd[6:].strip())
+        if low.startswith("/kill "):
+            return _r(said=_ok(self.system.kill_app(cmd[6:].strip())), agent="system")
+        if low.startswith("/setup "):
+            return self._cmd_setup(cmd[7:].strip())
+        if low.startswith("/ps"):
+            query = cmd[3:].strip()
+            result = self.system.list_running(query)
+            print(f"\n{C.LIFE}  Processes:\n{result}\n{C.RESET}")
+            return _r()
+        if low.startswith("/run "):
+            r = self.system.run_powershell(cmd[5:].strip())
+            out = r.get("stdout","") or r.get("stderr","") or r.get("error","error")
+            return _r(said=out[:400], agent="system")
+        if low == "/screenshot":
+            r = self.system.screenshot()
+            return _r(said=_ok(r), agent="system")
+
+        # ---- vscode ----------------------------------------------- #
+        if low.startswith("/vscode"):
+            return self._cmd_vscode(cmd)
 
         # ---- coaching -------------------------------------------- #
         if low == "/feedback":
@@ -680,13 +736,228 @@ class Router:
         return _r(said="__QUIT__")
 
     # ============================================================== #
-    #  SMART AUTO-ROUTING                                              #
+    #  MUSIC HANDLERS                                                  #
+    # ============================================================== #
+    def _cmd_play(self, query: str) -> Dict:
+        ev = ui.thinking(f"Finding on YouTube: {query}")
+        r  = self.music.play(query)
+        ev.set()
+        if not r["ok"]:
+            return _r(said=f"Music error: {r['error']}", agent="music")
+        return _r(said=r["msg"], agent="music")
+
+    def _cmd_queue(self, cmd: str) -> Dict:
+        low = cmd.lower()
+        if low.startswith("/queue add "):
+            query = cmd[11:].strip()
+            ev    = ui.thinking(f"Finding: {query}")
+            r     = self.music.queue_add(query)
+            ev.set()
+            return _r(said=r.get("msg", r.get("error","")), agent="music")
+        if low in ("/queue list", "/queue"):
+            return _r(said=self.music.list_queue(), agent="music")
+        if low == "/queue clear":
+            return _r(said=self.music.clear_queue(), agent="music")
+        return _r(said="Usage: /queue add <song>  |  /queue list  |  /queue clear")
+
+    # ============================================================== #
+    #  SYSTEM HANDLERS                                                 #
+    # ============================================================== #
+    def _cmd_install(self, app: str) -> Dict:
+        apps = [a.strip() for a in app.split(",")]
+        if len(apps) > 1:
+            results = self.system.install_multiple(apps)
+            lines   = [f"  {'ok' if r['ok'] else 'fail'}  {r.get('msg', r.get('error',''))}"
+                       for r in results]
+            return _r(said="\n".join(lines), agent="system")
+        r = self.system.install(app)
+        return _r(said=r.get("msg", r.get("error","")), agent="system")
+
+    def _cmd_open(self, target: str) -> Dict:
+        t = target.lower()
+        # URL
+        if target.startswith("http") or (
+            "." in target and "/" not in target and " " not in target
+        ):
+            r = self.system.open_url(target)
+        # code file
+        elif any(target.endswith(e) for e in (".py",".js",".ts",".json",".md",".txt")):
+            r = self.system.open_vscode(target)
+        # folder path
+        elif "/" in target or "\\" in target:
+            r = self.system.open_folder(target)
+        else:
+            r = self.system.open_app(target)
+        return _r(said=r.get("msg", r.get("error","")), agent="system")
+
+    def _cmd_setup(self, preset: str) -> Dict:
+        # VS Code extension preset?
+        if preset in VSCODE_EXTS:
+            ev = ui.thinking(f"Installing VS Code extensions: {preset}")
+            r  = self.system.install_vscode_extensions(preset)
+            ev.set()
+            return _r(said=r.get("msg", r.get("error","")), agent="system")
+        # Dev environment preset
+        ev = ui.thinking(f"Setting up: {preset}")
+        r  = self.system.setup_dev_env(preset)
+        ev.set()
+        lines = [
+            f"  {'ok' if re['ok'] else 'fail'}  {re['app']:<20} {re['msg']}"
+            for re in r.get("results", [])
+        ]
+        return _r(
+            box   = "\n".join(lines) if lines else r.get("error",""),
+            title = f"Setup: {preset}",
+            said  = r.get("msg", r.get("error","")),
+            color = C.LIFE,
+            agent = "system",
+        )
+
+    # ============================================================== #
+    #  VSCODE HANDLER                                                  #
+    # ============================================================== #
+    def _cmd_vscode(self, cmd: str) -> Dict:
+        parts = cmd.split(None, 2)
+        sub   = parts[1].lower() if len(parts) > 1 else "help"
+
+        if sub == "setup":
+            ev  = ui.thinking("Setting up VS Code + Sylvi AI extension")
+            msg = self.vscode.full_setup(self.brain)
+            ev.set()
+            return _r(said=msg, agent="code")
+
+        if sub == "server":
+            self.vscode.start_server(self.brain)
+            return _r(said=f"AI server running on http://localhost:{self.vscode.SERVER_PORT}", agent="code")
+
+        if sub == "extension":
+            ev = ui.thinking("Generating VS Code extension")
+            r  = self.vscode.generate_extension()
+            ev.set()
+            if not r["ok"]:
+                return _r(said=r["error"])
+            ev2 = ui.thinking("Installing extension into VS Code")
+            r2  = self.vscode.install_extension()
+            ev2.set()
+            return _r(said=r2.get("msg", r2.get("error","")), agent="code")
+
+        if sub == "settings":
+            r = self.vscode.apply_settings()
+            return _r(said=r.get("msg", r.get("error","")), agent="code")
+
+        if sub == "open":
+            path = parts[2].strip() if len(parts) > 2 else "."
+            r    = self.system.open_vscode(path)
+            return _r(said=r.get("msg", r.get("error","")), agent="code")
+
+        if sub == "extensions":
+            preset = parts[2].strip() if len(parts) > 2 else "python"
+            ev     = ui.thinking(f"Installing VS Code extensions: {preset}")
+            r      = self.system.install_vscode_extensions(preset)
+            ev.set()
+            return _r(said=r.get("msg", r.get("error","")), agent="code")
+
+        # help
+        lines = [
+            "VS Code commands:",
+            "  /vscode setup              Full setup: server + extension + settings",
+            "  /vscode server             Start Sylvi AI server (port 8765)",
+            "  /vscode extension          Generate + install the VS Code extension",
+            "  /vscode settings           Apply recommended settings.json",
+            "  /vscode open [path]        Open VS Code at a folder",
+            "  /vscode extensions python  Install extension preset",
+            "  Presets: python  web  git  ai  themes  utils",
+            "",
+            "Inside VS Code after setup:",
+            "  Ctrl+Shift+S              Open Sylvi AI chat panel",
+            "  Right-click selection     Sylvi: Explain / Fix Code",
+            "  Ctrl+Shift+P              Sylvi: Generate Code / Review File",
+        ]
+        return _r(said="\n".join(lines), agent="code")
+
+    # ============================================================== #
+    #  SMART AUTO-ROUTING  (voice-aware)                              #
     # ============================================================== #
     def _smart_dispatch(self, user_input: str) -> Dict:
         self.exchange_count += 1
-        route = self.brain.route(user_input)
+        t = user_input.lower().strip()
 
-        # web
+        # ---- MUSIC (voice triggers) ------------------------------ #
+        _MUSIC_PLAY = re.compile(
+            r"^(play|stream|put on|start playing|i want to listen to|"
+            r"play some|play me|queue up)\s+(.+)", re.I
+        )
+        _MUSIC_CTRL = {
+            r"\b(next|skip|next song|skip this)\b"     : lambda: self.music.next_track(),
+            r"\b(pause|pause (the )?music)\b"          : lambda: self.music.pause(),
+            r"\b(resume|unpause|continue playing)\b"   : lambda: self.music.resume(),
+            r"\b(stop|stop (the )?music|turn off music)\b": lambda: self.music.stop(),
+            r"\b(what'?s? playing|now playing|current song)\b": lambda: self.music.now_playing(),
+        }
+        if not self.roleplay_active:
+            m = _MUSIC_PLAY.match(t)
+            if m:
+                query = m.group(2).strip()
+                ev = ui.thinking(f"Searching YouTube: {query}")
+                r  = self.music.play(query)
+                ev.set()
+                self.active_agent = "music"
+                return _r(said=r.get("msg", r.get("error","")), agent="music")
+
+            for pattern, action in _MUSIC_CTRL.items():
+                if re.search(pattern, t):
+                    self.active_agent = "music"
+                    return _r(said=action(), agent="music")
+
+            # volume by voice:  "set volume to 60" / "volume 80"
+            vm = re.search(r"\bvolume\b.*?(\d{1,3})", t)
+            if vm:
+                return _r(said=self.music.set_volume(int(vm.group(1))), agent="music")
+
+        # ---- SYSTEM (voice triggers) ----------------------------- #
+        _OPEN = re.compile(
+            r"^(open|launch|start|run|fire up)\s+(.+?)(\s+for me)?$", re.I
+        )
+        _INSTALL = re.compile(
+            r"^(install|download and install|get me|set up)\s+(.+?)(\s+for me)?$", re.I
+        )
+        _KILL = re.compile(
+            r"^(close|kill|quit|shut down|end)\s+(.+?)(\s+please)?$", re.I
+        )
+        if not self.roleplay_active:
+            m = _OPEN.match(t)
+            if m:
+                target = m.group(2).strip()
+                # don't capture generic words
+                if target not in ("it","that","this","the app","an app","something"):
+                    result = self._cmd_open(target)
+                    self.active_agent = "system"
+                    return result
+
+            m = _INSTALL.match(t)
+            if m:
+                app = m.group(2).strip()
+                if app not in ("it","that","this","something"):
+                    result = self._cmd_install(app)
+                    self.active_agent = "system"
+                    return result
+
+            m = _KILL.match(t)
+            if m:
+                app = m.group(2).strip()
+                if app not in ("it","that","this"):
+                    r = self.system.kill_app(app)
+                    self.active_agent = "system"
+                    return _r(said=r.get("msg", r.get("error","")), agent="system")
+
+            # setup dev environment by voice
+            setup_m = re.search(r"set\s?up\s+(my\s+)?([\w\-]+)\s+(dev|development|environment)", t)
+            if setup_m:
+                preset = setup_m.group(2).strip()
+                return self._cmd_setup(preset)
+
+        # ---- WEB ------------------------------------------------- #
+        route = self.brain.route(user_input)
         if route == "web" and not self.roleplay_active:
             query   = re.sub(
                 r"(search for|look up|find info about|browse|tell me about)",
@@ -702,23 +973,23 @@ class Router:
             self.active_agent = "web"
             return _r(said=summary, agent="web")
 
-        # weather
+        # ---- WEATHER --------------------------------------------- #
         if route == "daily_weather" and not self.roleplay_active:
             m    = re.search(r"weather\s+(?:in\s+|for\s+)?(.+?)(?:\?|$)", user_input, re.I)
             city = m.group(1).strip() if m else "London"
             return self._cmd_weather(city)
 
-        # time
+        # ---- TIME ------------------------------------------------ #
         if route == "daily_time" and not self.roleplay_active:
             return self._cmd_time()
 
-        # calc
+        # ---- CALC ------------------------------------------------ #
         if route == "daily_calc" and not self.roleplay_active:
             m = re.search(r"[\d\s+\-*/().,^%]+", user_input)
             if m:
                 return _r(said=self.daily.calculate(m.group().strip()), agent="daily")
 
-        # file read
+        # ---- FILE READ ------------------------------------------- #
         if route == "file" and not self.roleplay_active:
             m = re.search(r"[\w\-./]+\.\w+", user_input)
             if m:
@@ -730,7 +1001,7 @@ class Router:
                     self.active_agent = "file"
                     return _r(said=analysis, agent="File")
 
-        # file create
+        # ---- FILE CREATE ----------------------------------------- #
         if route == "file_create" and not self.roleplay_active:
             fn_m  = re.search(r"[\w\-./]+\.\w+", user_input)
             dir_m = re.search(
@@ -746,7 +1017,7 @@ class Router:
                 self.active_agent = "file"
                 return _r(said=_ok(r), agent="file")
 
-        # chat / roleplay fallback
+        # ---- CHAT / ROLEPLAY FALLBACK ---------------------------- #
         ev = ui.thinking()
         if self.roleplay_active:
             reply = self.brain.roleplay_continue(

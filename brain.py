@@ -218,9 +218,35 @@ class SylviBrain:
     def route(self, text: str) -> str:
         """
         Return the agent name best suited for this input:
-        web | daily_weather | daily_time | daily_calc | file | file_create | chat
+        web | daily_weather | daily_time | daily_calc |
+        file | file_create | music | system_open | system_install | chat
         """
         t = text.lower()
+
+        # music
+        if re.search(r"\b(play|stream|put on|queue up|music|song|playlist|"
+                     r"lofi|chill|hip hop|jazz|rock|podcast)\b", t):
+            if re.search(r"\b(play|stream|put on|queue|listen|hear)\b", t):
+                return "music"
+
+        # music controls
+        if re.search(r"\b(next song|skip track|pause music|stop music|"
+                     r"resume music|now playing|volume \d)\b", t):
+            return "music"
+
+        # system - open app
+        if re.search(r"\b(open|launch|start|fire up)\b", t) and \
+                re.search(r"\b(spotify|chrome|firefox|discord|vscode|notepad|"
+                          r"explorer|terminal|powershell|steam|obs|vlc)\b", t):
+            return "system_open"
+
+        # system - install
+        if re.search(r"\b(install|download and install)\b", t):
+            return "system_install"
+
+        # vscode
+        if re.search(r"\b(vscode|vs code|visual studio code|cursor)\b", t):
+            return "vscode"
 
         if any(w in t for w in ("search", "look up", "find info", "browse",
                                   "http://", "https://", "www.", "news about")):
@@ -244,8 +270,7 @@ class SylviBrain:
             return "file"
 
         if any(w in t for w in ("create file", "make file", "new file", "write file",
-                                  "create folder", "make folder", "mkdir", "create a script",
-                                  "create a project")):
+                                  "create folder", "make folder", "mkdir")):
             return "file_create"
 
         return "chat"

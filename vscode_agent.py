@@ -1,447 +1,585 @@
 """
-system_agent.py
+vscode_agent.py
 ---------------
-Windows system automation for Sylvi.
+Makes Sylvi work inside VS Code like Cursor.
 
-Features:
-  - Install apps via winget  ("install VS Code", "install Chrome")
-  - Open any app by voice    ("open Spotify", "open notepad")
-  - Setup full dev environment in one command
-  - List installed apps
-  - Kill processes by name
-  - Open websites in default browser
-  - Get system info (RAM, CPU, disk)
-  - Run PowerShell scripts
-  - Schedule tasks (Windows Task Scheduler)
-  - Keyboard/mouse automation via pyautogui
+Part 1 - sylvi_server.py (FastAPI local HTTP server)
+  VS Code extension calls  http://localhost:8765/ask
+  Sylvi brain responds with AI code suggestions
 
-Dependencies:
-    pip install psutil pyautogui pygetwindow
-    winget must be installed (comes with Windows 10/11)
+Part 2 - VS Code extension generator
+  Generates a ready-to-install VS Code extension that adds:
+    - Chat panel (Ctrl+Shift+S)
+    - Right-click: "Ask Sylvi" on any selected code
+    - Inline suggestion trigger
+    - Status bar icon
+
+Part 3 - Settings and keybindings applier
+
+Usage from Sylvi:
+    /vscode setup          - full setup (server + extension + settings)
+    /vscode server         - start the Sylvi AI server
+    /vscode extension      - generate and install the extension
+    /vscode extensions web - install VS Code extension preset
+    /vscode settings       - apply recommended settings.json
+    /vscode open [path]    - open VS Code at path
 """
 
 import os
-import re
-import sys
-import time
+import json
 import shutil
 import subprocess
 import threading
-import webbrowser
-from typing import Any, Dict, List, Optional
+from pathlib import Path
+from typing import Any, Dict
 
 from config import C
 
-# ------------------------------------------------------------------ #
-#  OPTIONAL IMPORTS                                                    #
-# ------------------------------------------------------------------ #
-try:
-    import psutil
-    PSUTIL_OK = True
-except ImportError:
-    PSUTIL_OK = False
-
-try:
-    import pyautogui
-    pyautogui.FAILSAFE = True
-    PYAUTOGUI_OK = True
-except ImportError:
-    PYAUTOGUI_OK = False
-
-try:
-    import pygetwindow as gw
-    PYGETWINDOW_OK = True
-except ImportError:
-    PYGETWINDOW_OK = False
-
 
 # ------------------------------------------------------------------ #
-#  APP DATABASE                                                        #
+#  VS CODE AGENT                                                       #
 # ------------------------------------------------------------------ #
-# Maps natural names -> (winget_id, exe_name, window_keyword)
-APP_DB: Dict[str, tuple] = {
-    "vscode"       : ("Microsoft.VisualStudioCode", "Code.exe",         "Visual Studio Code"),
-    "vs code"      : ("Microsoft.VisualStudioCode", "Code.exe",         "Visual Studio Code"),
-    "visual studio code": ("Microsoft.VisualStudioCode", "Code.exe",    "Visual Studio Code"),
-    "chrome"       : ("Google.Chrome",              "chrome.exe",       "Chrome"),
-    "firefox"      : ("Mozilla.Firefox",            "firefox.exe",      "Firefox"),
-    "discord"      : ("Discord.Discord",            "Discord.exe",      "Discord"),
-    "spotify"      : ("Spotify.Spotify",            "Spotify.exe",      "Spotify"),
-    "steam"        : ("Valve.Steam",                "steam.exe",        "Steam"),
-    "git"          : ("Git.Git",                    "git.exe",          None),
-    "python"       : ("Python.Python.3.12",         "python.exe",       None),
-    "node"         : ("OpenJS.NodeJS",              "node.exe",         None),
-    "nodejs"       : ("OpenJS.NodeJS",              "node.exe",         None),
-    "notepad++"    : ("Notepad++.Notepad++",        "notepad++.exe",    "Notepad++"),
-    "7zip"         : ("7zip.7zip",                  "7zFM.exe",         "7-Zip"),
-    "vlc"          : ("VideoLAN.VLC",               "vlc.exe",          "VLC"),
-    "obs"          : ("OBSProject.OBSStudio",       "obs64.exe",        "OBS"),
-    "postman"      : ("Postman.Postman",            "Postman.exe",      "Postman"),
-    "docker"       : ("Docker.DockerDesktop",       "Docker Desktop.exe","Docker"),
-    "winrar"       : ("RARLab.WinRAR",              "WinRAR.exe",       "WinRAR"),
-    "zoom"         : ("Zoom.Zoom",                  "Zoom.exe",         "Zoom"),
-    "telegram"     : ("Telegram.TelegramDesktop",   "Telegram.exe",     "Telegram"),
-    "whatsapp"     : ("9NKSQGP7F2NH",              "WhatsApp.exe",     "WhatsApp"),  # MS Store
-    "cursor"       : ("Anysphere.Cursor",           "Cursor.exe",       "Cursor"),
-    "powershell"   : (None,                         "powershell.exe",   "PowerShell"),
-    "notepad"      : (None,                         "notepad.exe",      "Notepad"),
-    "calculator"   : (None,                         "calc.exe",         "Calculator"),
-    "explorer"     : (None,                         "explorer.exe",     "File Explorer"),
-    "task manager" : (None,                         "taskmgr.exe",      "Task Manager"),
-}
+class VSCodeAgent:
+    """VS Code integration manager."""
 
-# Dev environment presets
-DEV_PRESETS: Dict[str, List[str]] = {
-    "python-dev"  : ["vscode", "python", "git"],
-    "web-dev"     : ["vscode", "nodejs", "git", "chrome"],
-    "full-stack"  : ["vscode", "nodejs", "python", "git", "chrome", "postman", "docker"],
-    "data-science": ["vscode", "python", "git"],
-    "gaming"      : ["discord", "steam", "obs", "chrome"],
-}
-
-# VS Code extensions presets
-VSCODE_EXTS: Dict[str, List[str]] = {
-    "python"   : ["ms-python.python", "ms-python.vscode-pylance",
-                  "ms-python.debugpy", "njpwerner.autodocstring"],
-    "web"      : ["esbenp.prettier-vscode", "dbaeumer.vscode-eslint",
-                  "formulahendry.auto-rename-tag", "ritwickdey.LiveServer"],
-    "git"      : ["eamodio.gitlens", "mhutchie.git-graph"],
-    "ai"       : ["Continue.continue", "GitHub.copilot"],
-    "themes"   : ["zhuangtongfa.material-theme", "PKief.material-icon-theme",
-                  "GitHub.github-vscode-theme"],
-    "utils"    : ["usernamehw.errorlens", "streetsidesoftware.code-spell-checker",
-                  "wayou.vscode-todo-highlight", "mechatroner.rainbow-csv"],
-}
-
-
-# ------------------------------------------------------------------ #
-#  AGENT                                                               #
-# ------------------------------------------------------------------ #
-class SystemAgent:
-    """Windows system automation."""
+    SERVER_PORT = 8765
+    _server_thread = None
+    _server_running = False
 
     def __init__(self) -> None:
-        self.winget_ok = shutil.which("winget") is not None
-        if self.winget_ok:
-            print(f"{C.INFO}  System     : winget detected{C.RESET}")
+        self.code_cmd = shutil.which("code")
+        if self.code_cmd:
+            print(f"{C.CODE}  VS Code    : found at {self.code_cmd}{C.RESET}")
         else:
-            print(f"{C.WARN}  System     : winget not found (Windows 10/11 required){C.RESET}")
-        if PSUTIL_OK:
-            print(f"{C.INFO}  System     : psutil ready (system info enabled){C.RESET}")
+            print(f"{C.WARN}  VS Code    : not found in PATH{C.RESET}")
 
     # -------------------------------------------------------------- #
-    #  INSTALL                                                         #
+    #  FULL SETUP                                                      #
     # -------------------------------------------------------------- #
-    def install(self, app_name: str) -> Dict[str, Any]:
-        """Install an app via winget."""
-        if not self.winget_ok:
-            return {"ok": False, "error": "winget not available on this system."}
+    def full_setup(self, brain) -> str:
+        """Run complete Sylvi-in-VSCode setup."""
+        steps = []
 
-        key = app_name.lower().strip()
-        entry = APP_DB.get(key)
+        # 1. Generate extension files
+        r = self.generate_extension()
+        steps.append(f"  Extension files: {'ok' if r['ok'] else r.get('error','')}")
 
-        if entry:
-            winget_id = entry[0]
-            if not winget_id:
-                return {"ok": False,
-                        "error": f"'{app_name}' is a built-in Windows app, no install needed."}
-        else:
-            # Pass the name directly to winget search
-            winget_id = app_name
+        # 2. Apply settings
+        r2 = self.apply_settings()
+        steps.append(f"  Settings.json:   {'ok' if r2['ok'] else r2.get('error','')}")
 
-        print(f"{C.INFO}  [INSTALL] {app_name}  ({winget_id}){C.RESET}")
-        print(f"{C.DIM}  Running: winget install {winget_id}{C.RESET}")
+        # 3. Install extension
+        r3 = self.install_extension()
+        steps.append(f"  Install ext:     {'ok' if r3['ok'] else r3.get('error','')}")
 
+        # 4. Start server
+        self.start_server(brain)
+        steps.append(f"  AI server:       running on port {self.SERVER_PORT}")
+
+        return "VS Code setup complete:\n" + "\n".join(steps)
+
+    # -------------------------------------------------------------- #
+    #  EXTENSION GENERATOR                                             #
+    # -------------------------------------------------------------- #
+    def generate_extension(self) -> Dict[str, Any]:
+        """Generate the VS Code extension source files."""
+        ext_dir = Path(os.path.expanduser("~")) / ".sylvi" / "vscode-extension"
+        ext_dir.mkdir(parents=True, exist_ok=True)
+
+        # package.json
+        package = {
+            "name"       : "sylvi-ai",
+            "displayName": "Sylvi AI",
+            "description": "Sylvi Multi-Agent AI inside VS Code",
+            "version"    : "1.0.0",
+            "publisher"  : "sylvi",
+            "engines"    : {"vscode": "^1.74.0"},
+            "categories" : ["AI", "Other"],
+            "activationEvents": ["onStartupFinished"],
+            "main"       : "./extension.js",
+            "contributes": {
+                "commands": [
+                    {
+                        "command": "sylvi.openChat",
+                        "title"  : "Sylvi: Open AI Chat",
+                    },
+                    {
+                        "command": "sylvi.explainCode",
+                        "title"  : "Sylvi: Explain Selected Code",
+                    },
+                    {
+                        "command": "sylvi.fixCode",
+                        "title"  : "Sylvi: Fix Selected Code",
+                    },
+                    {
+                        "command": "sylvi.generateCode",
+                        "title"  : "Sylvi: Generate Code from Comment",
+                    },
+                    {
+                        "command": "sylvi.reviewFile",
+                        "title"  : "Sylvi: Review This File",
+                    },
+                ],
+                "menus": {
+                    "editor/context": [
+                        {
+                            "command": "sylvi.explainCode",
+                            "when"   : "editorHasSelection",
+                            "group"  : "sylvi@1",
+                        },
+                        {
+                            "command": "sylvi.fixCode",
+                            "when"   : "editorHasSelection",
+                            "group"  : "sylvi@2",
+                        },
+                    ],
+                },
+                "keybindings": [
+                    {
+                        "command": "sylvi.openChat",
+                        "key"    : "ctrl+shift+s",
+                        "when"   : "editorTextFocus",
+                    },
+                ],
+                "configuration": {
+                    "title": "Sylvi AI",
+                    "properties": {
+                        "sylvi.serverUrl": {
+                            "type"       : "string",
+                            "default"    : f"http://localhost:{self.SERVER_PORT}",
+                            "description": "Sylvi AI server URL",
+                        },
+                    },
+                },
+            },
+        }
+
+        (ext_dir / "package.json").write_text(
+            json.dumps(package, indent=2), encoding="utf-8"
+        )
+
+        # extension.js
+        extension_js = f'''
+const vscode = require('vscode');
+const http   = require('http');
+
+const SERVER = 'http://localhost:{self.SERVER_PORT}';
+let outputChannel;
+let chatPanel;
+
+// ------------------------------------------------------------------ //
+//  HTTP helper                                                         //
+// ------------------------------------------------------------------ //
+function askSylvi(prompt, context) {{
+  return new Promise((resolve, reject) => {{
+    const body = JSON.stringify({{ prompt, context }});
+    const opts = {{
+      hostname: 'localhost',
+      port    : {self.SERVER_PORT},
+      path    : '/ask',
+      method  : 'POST',
+      headers : {{ 'Content-Type': 'application/json',
+                   'Content-Length': Buffer.byteLength(body) }},
+    }};
+    const req = http.request(opts, res => {{
+      let data = '';
+      res.on('data', c => data += c);
+      res.on('end', () => {{
+        try   {{ resolve(JSON.parse(data).reply); }}
+        catch {{ resolve(data); }}
+      }});
+    }});
+    req.on('error', e => reject(e));
+    req.write(body);
+    req.end();
+  }});
+}}
+
+// ------------------------------------------------------------------ //
+//  WEBVIEW PANEL (Chat UI)                                             //
+// ------------------------------------------------------------------ //
+function getWebviewContent() {{
+  return `
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="UTF-8">
+<meta name="viewport" content="width=device-width, initial-scale=1.0">
+<title>Sylvi AI</title>
+<style>
+  * {{ box-sizing: border-box; margin: 0; padding: 0; }}
+  body {{
+    font-family: 'Segoe UI', sans-serif;
+    background: #0d1117;
+    color: #e6edf3;
+    height: 100vh;
+    display: flex;
+    flex-direction: column;
+    padding: 12px;
+  }}
+  #header {{
+    font-size: 16px;
+    font-weight: bold;
+    color: #00b4d8;
+    padding-bottom: 10px;
+    border-bottom: 1px solid #21262d;
+    margin-bottom: 10px;
+  }}
+  #messages {{
+    flex: 1;
+    overflow-y: auto;
+    display: flex;
+    flex-direction: column;
+    gap: 8px;
+    padding-bottom: 8px;
+  }}
+  .msg {{
+    padding: 8px 12px;
+    border-radius: 6px;
+    max-width: 90%;
+    font-size: 13px;
+    line-height: 1.5;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }}
+  .msg.user   {{ background: #161b22; border-left: 3px solid #00b4d8; align-self: flex-end; }}
+  .msg.sylvi  {{ background: #0a2540; border-left: 3px solid #3fb950; align-self: flex-start; }}
+  .msg.thinking {{ background: #1a1a2e; border-left: 3px solid #e3b341; color: #8b949e; font-style: italic; }}
+  code {{ background: #21262d; padding: 2px 5px; border-radius: 3px; font-family: Consolas; font-size: 12px; }}
+  pre  {{ background: #161b22; padding: 8px; border-radius: 4px; overflow-x: auto; }}
+  #input-row {{
+    display: flex;
+    gap: 8px;
+    margin-top: 8px;
+  }}
+  #userInput {{
+    flex: 1;
+    background: #161b22;
+    border: 1px solid #30363d;
+    border-radius: 6px;
+    color: #e6edf3;
+    padding: 8px 12px;
+    font-size: 13px;
+    outline: none;
+    resize: none;
+    height: 38px;
+  }}
+  #userInput:focus {{ border-color: #00b4d8; }}
+  #sendBtn {{
+    background: #00b4d8;
+    color: #0d1117;
+    border: none;
+    border-radius: 6px;
+    padding: 0 16px;
+    font-weight: bold;
+    cursor: pointer;
+    font-size: 13px;
+  }}
+  #sendBtn:hover {{ background: #0096b7; }}
+</style>
+</head>
+<body>
+<div id="header">Sylvi AI</div>
+<div id="messages">
+  <div class="msg sylvi">Hello! I am Sylvi. Ask me anything about your code, or just chat.</div>
+</div>
+<div id="input-row">
+  <textarea id="userInput" placeholder="Ask Sylvi..." rows="1"></textarea>
+  <button id="sendBtn" onclick="sendMsg()">Send</button>
+</div>
+<script>
+  const vscode = acquireVsCodeApi();
+  const msgs   = document.getElementById('messages');
+  const input  = document.getElementById('userInput');
+
+  function addMsg(role, text) {{
+    const d = document.createElement('div');
+    d.className = 'msg ' + role;
+    d.textContent = text;
+    msgs.appendChild(d);
+    msgs.scrollTop = msgs.scrollHeight;
+    return d;
+  }}
+
+  function sendMsg() {{
+    const txt = input.value.trim();
+    if (!txt) return;
+    addMsg('user', txt);
+    input.value = '';
+    const thinking = addMsg('thinking', 'Sylvi is thinking...');
+    vscode.postMessage({{ type: 'ask', text: txt }});
+    window.addEventListener('message', function handler(e) {{
+      if (e.data.type === 'reply') {{
+        thinking.remove();
+        addMsg('sylvi', e.data.text);
+        window.removeEventListener('message', handler);
+      }}
+    }});
+  }}
+
+  input.addEventListener('keydown', e => {{
+    if (e.key === 'Enter' && !e.shiftKey) {{ e.preventDefault(); sendMsg(); }}
+  }});
+</script>
+</body>
+</html>`;
+}}
+
+// ------------------------------------------------------------------ //
+//  COMMANDS                                                            //
+// ------------------------------------------------------------------ //
+async function getSelectedCode(editor) {{
+  if (!editor) return '';
+  const sel = editor.selection;
+  return sel.isEmpty ? '' : editor.document.getText(sel);
+}}
+
+async function explainCode(editor) {{
+  const code = await getSelectedCode(editor);
+  if (!code) return vscode.window.showWarningMessage('Select some code first.');
+  vscode.window.withProgress({{ location: vscode.ProgressLocation.Notification,
+    title: 'Sylvi: Explaining...' }}, async () => {{
+    const reply = await askSylvi('Explain this code in clear simple terms:', code);
+    outputChannel.appendLine('\\n--- EXPLAIN ---\\n' + reply);
+    outputChannel.show();
+  }});
+}}
+
+async function fixCode(editor) {{
+  const code = await getSelectedCode(editor);
+  if (!code) return vscode.window.showWarningMessage('Select some code first.');
+  vscode.window.withProgress({{ location: vscode.ProgressLocation.Notification,
+    title: 'Sylvi: Finding fixes...' }}, async () => {{
+    const reply = await askSylvi('Find bugs and suggest fixes for this code:', code);
+    outputChannel.appendLine('\\n--- FIX ---\\n' + reply);
+    outputChannel.show();
+  }});
+}}
+
+async function reviewFile(editor) {{
+  if (!editor) return;
+  const text  = editor.document.getText();
+  const fname = editor.document.fileName.split('\\\\').pop().split('/').pop();
+  vscode.window.withProgress({{ location: vscode.ProgressLocation.Notification,
+    title: 'Sylvi: Reviewing file...' }}, async () => {{
+    const reply = await askSylvi('Do a full code review of ' + fname + ':', text.slice(0, 6000));
+    outputChannel.appendLine('\\n--- REVIEW: ' + fname + ' ---\\n' + reply);
+    outputChannel.show();
+  }});
+}}
+
+// ------------------------------------------------------------------ //
+//  ACTIVATE                                                            //
+// ------------------------------------------------------------------ //
+function activate(context) {{
+  outputChannel = vscode.window.createOutputChannel('Sylvi AI');
+
+  // Status bar
+  const item = vscode.window.createStatusBarItem(vscode.StatusBarAlignment.Right, 100);
+  item.text        = '$(sparkle) Sylvi';
+  item.tooltip     = 'Open Sylvi AI Chat  (Ctrl+Shift+S)';
+  item.command     = 'sylvi.openChat';
+  item.backgroundColor = new vscode.ThemeColor('statusBarItem.warningBackground');
+  item.show();
+  context.subscriptions.push(item);
+
+  // Open chat panel
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sylvi.openChat', () => {{
+      if (chatPanel) {{ chatPanel.reveal(); return; }}
+      chatPanel = vscode.window.createWebviewPanel(
+        'sylviChat', 'Sylvi AI', vscode.ViewColumn.Beside,
+        {{ enableScripts: true, retainContextWhenHidden: true }}
+      );
+      chatPanel.webview.html = getWebviewContent();
+      chatPanel.webview.onDidReceiveMessage(async msg => {{
+        if (msg.type === 'ask') {{
+          const editor  = vscode.window.activeTextEditor;
+          const context = editor ? editor.document.getText().slice(0, 2000) : '';
+          const reply   = await askSylvi(msg.text, context);
+          chatPanel.webview.postMessage({{ type: 'reply', text: reply }});
+        }}
+      }});
+      chatPanel.onDidDispose(() => {{ chatPanel = null; }});
+    }})
+  );
+
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sylvi.explainCode', () =>
+      explainCode(vscode.window.activeTextEditor))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sylvi.fixCode', () =>
+      fixCode(vscode.window.activeTextEditor))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sylvi.reviewFile', () =>
+      reviewFile(vscode.window.activeTextEditor))
+  );
+  context.subscriptions.push(
+    vscode.commands.registerCommand('sylvi.generateCode', async () => {{
+      const input = await vscode.window.showInputBox({{
+        prompt     : 'Describe what you want to generate',
+        placeHolder: 'e.g. a function that sorts a list by key',
+      }});
+      if (!input) return;
+      const editor = vscode.window.activeTextEditor;
+      const lang   = editor ? editor.document.languageId : 'python';
+      vscode.window.withProgress({{ location: vscode.ProgressLocation.Notification,
+        title: 'Sylvi: Generating...' }}, async () => {{
+        const reply = await askSylvi('Generate ' + lang + ' code for: ' + input, '');
+        outputChannel.appendLine('\\n--- GENERATED ---\\n' + reply);
+        outputChannel.show();
+      }});
+    }})
+  );
+
+  vscode.window.showInformationMessage('Sylvi AI is ready! Press Ctrl+Shift+S to open chat.');
+}}
+
+function deactivate() {{}}
+module.exports = {{ activate, deactivate }};
+'''.strip()
+
+        (ext_dir / "extension.js").write_text(extension_js, encoding="utf-8")
+
+        # .vscodeignore
+        (ext_dir / ".vscodeignore").write_text(
+            ".vscode/**\n.gitignore\n*.vsix\n", encoding="utf-8"
+        )
+
+        return {"ok": True, "path": str(ext_dir),
+                "msg": f"Extension files written to {ext_dir}"}
+
+    def install_extension(self) -> Dict[str, Any]:
+        """Install the extension using VS Code CLI."""
+        if not self.code_cmd:
+            return {"ok": False, "error": "VS Code not found in PATH."}
+
+        ext_dir = Path(os.path.expanduser("~")) / ".sylvi" / "vscode-extension"
+        if not (ext_dir / "extension.js").exists():
+            r = self.generate_extension()
+            if not r["ok"]:
+                return r
+
+        # Try vsce package + install; fallback to --install-extension dir
         try:
             result = subprocess.run(
-                ["winget", "install", "--id", winget_id,
-                 "--accept-package-agreements", "--accept-source-agreements",
-                 "--silent"],
-                capture_output=False,
-                text=True,
-                timeout=300,
+                ["code", "--install-extension", str(ext_dir),
+                 "--force"],
+                capture_output=True, text=True,
             )
             if result.returncode == 0:
-                return {"ok": True,  "msg": f"Installed: {app_name}"}
-            return {"ok": False, "error": f"winget returned code {result.returncode}"}
-        except subprocess.TimeoutExpired:
-            return {"ok": False, "error": "Install timed out (>5 min)."}
+                return {"ok": True,
+                        "msg": "Sylvi extension installed.  Reload VS Code (Ctrl+Shift+P -> Reload Window)."}
+            # Fallback: copy to extensions folder directly
+            return self._copy_extension_manually(ext_dir)
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
-    def install_multiple(self, apps: List[str]) -> List[Dict]:
-        return [self.install(a) for a in apps]
+    def _copy_extension_manually(self, src: Path) -> Dict[str, Any]:
+        """Copy extension directly to VS Code extensions folder."""
+        ext_dest = Path(os.path.expanduser("~")) / ".vscode" / "extensions" / "sylvi-ai-1.0.0"
+        try:
+            if ext_dest.exists():
+                shutil.rmtree(ext_dest)
+            shutil.copytree(src, ext_dest)
+            return {"ok": True,
+                    "msg": f"Extension copied to {ext_dest}.  Reload VS Code."}
+        except Exception as e:
+            return {"ok": False, "error": str(e)}
 
-    def setup_dev_env(self, preset: str) -> Dict[str, Any]:
-        """Install a preset bundle of developer tools."""
-        key = preset.lower().strip()
-        apps = DEV_PRESETS.get(key)
-        if not apps:
-            available = ", ".join(DEV_PRESETS.keys())
-            return {"ok": False,
-                    "error": f"Unknown preset '{preset}'.  Available: {available}"}
-
-        print(f"{C.INFO}  [DEV SETUP] Preset: {preset}  ({len(apps)} apps){C.RESET}")
-        results = []
-        for app in apps:
-            r = self.install(app)
-            results.append({"app": app, "ok": r["ok"],
-                             "msg": r.get("msg", r.get("error", ""))})
-
-        ok_count   = sum(1 for r in results if r["ok"])
-        fail_count = len(results) - ok_count
-        return {
-            "ok"     : fail_count == 0,
-            "msg"    : f"Setup complete: {ok_count} installed, {fail_count} failed.",
-            "results": results,
-        }
-
-    # -------------------------------------------------------------- #
-    #  VS CODE EXTENSION INSTALLER                                     #
-    # -------------------------------------------------------------- #
-    def install_vscode_extensions(self, preset: str) -> Dict[str, Any]:
-        """Install VS Code extensions by preset name."""
-        code_cmd = shutil.which("code")
-        if not code_cmd:
-            return {"ok": False,
-                    "error": "VS Code not found in PATH.  Install VS Code first."}
-
-        key  = preset.lower().strip()
-        exts = VSCODE_EXTS.get(key)
-        if not exts:
-            available = ", ".join(VSCODE_EXTS.keys())
-            return {"ok": False,
-                    "error": f"Unknown preset '{preset}'.  Available: {available}"}
-
-        installed = []
-        failed    = []
-        for ext in exts:
-            r = subprocess.run(
-                ["code", "--install-extension", ext, "--force"],
-                capture_output=True, text=True,
-            )
-            if r.returncode == 0:
-                installed.append(ext)
-                print(f"{C.COACH}  [ok] {ext}{C.RESET}")
-            else:
-                failed.append(ext)
-                print(f"{C.ERR}  [fail] {ext}{C.RESET}")
-
-        return {
-            "ok"       : len(failed) == 0,
-            "msg"      : f"Installed {len(installed)} extensions. Failed: {len(failed)}",
-            "installed": installed,
-            "failed"   : failed,
-        }
-
-    def apply_vscode_settings(self, profile: str = "sylvi") -> Dict[str, Any]:
-        """Write recommended VS Code settings.json."""
-        settings_path = os.path.expandvars(
-            r"%APPDATA%\Code\User\settings.json"
-        )
-
+    def apply_settings(self) -> Dict[str, Any]:
+        """Apply recommended VS Code settings."""
+        settings_path = Path(os.path.expandvars(r"%APPDATA%")) / "Code" / "User" / "settings.json"
         settings = {
             "editor.fontFamily"          : "'JetBrains Mono', 'Cascadia Code', Consolas",
             "editor.fontSize"            : 14,
             "editor.lineHeight"          : 1.6,
             "editor.tabSize"             : 4,
-            "editor.insertSpaces"        : True,
             "editor.wordWrap"            : "on",
             "editor.minimap.enabled"     : False,
-            "editor.renderWhitespace"    : "boundary",
             "editor.bracketPairColorization.enabled": True,
             "editor.formatOnSave"        : True,
-            "editor.suggestSelection"    : "first",
+            "editor.renderWhitespace"    : "boundary",
             "terminal.integrated.fontFamily": "JetBrains Mono",
             "terminal.integrated.fontSize"  : 13,
-            "workbench.colorTheme"       : "One Dark Pro",
+            "workbench.colorTheme"       : "GitHub Dark",
             "workbench.iconTheme"        : "material-icon-theme",
-            "workbench.startupEditor"    : "none",
             "files.autoSave"             : "afterDelay",
             "files.autoSaveDelay"        : 1000,
-            "window.titleBarStyle"       : "custom",
             "editor.inlineSuggest.enabled": True,
+            "sylvi.serverUrl"            : f"http://localhost:{self.SERVER_PORT}",
         }
-
         try:
-            import json
-            os.makedirs(os.path.dirname(settings_path), exist_ok=True)
-            # Merge with existing if present
+            settings_path.parent.mkdir(parents=True, exist_ok=True)
             existing = {}
-            if os.path.exists(settings_path):
-                with open(settings_path) as f:
-                    existing = json.load(f)
+            if settings_path.exists():
+                existing = json.loads(settings_path.read_text(encoding="utf-8"))
             existing.update(settings)
-            with open(settings_path, "w") as f:
-                json.dump(existing, f, indent=4)
-            return {"ok": True, "msg": f"VS Code settings applied to {settings_path}"}
+            settings_path.write_text(json.dumps(existing, indent=4), encoding="utf-8")
+            return {"ok": True, "msg": f"Settings applied: {settings_path}"}
         except Exception as e:
             return {"ok": False, "error": str(e)}
 
     # -------------------------------------------------------------- #
-    #  OPEN APPS                                                       #
+    #  LOCAL AI SERVER                                                 #
     # -------------------------------------------------------------- #
-    def open_app(self, app_name: str, path: Optional[str] = None) -> Dict[str, Any]:
-        """Open an application by name."""
-        key = app_name.lower().strip()
+    def start_server(self, brain) -> None:
+        """Start a local FastAPI server that VS Code extension talks to."""
+        if VSCodeAgent._server_running:
+            print(f"{C.CODE}  Sylvi server already running on port {self.SERVER_PORT}{C.RESET}")
+            return
 
-        if path:
-            exe = path
-        else:
-            entry = APP_DB.get(key)
-            exe   = entry[1] if entry else app_name
-
-        try:
-            if sys.platform == "win32":
-                os.startfile(exe) if os.path.isabs(exe) else subprocess.Popen(
-                    ["start", "", exe], shell=True
-                )
-            return {"ok": True, "msg": f"Opened: {app_name}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def open_folder(self, path: str) -> Dict[str, Any]:
-        """Open a folder in Windows Explorer."""
-        try:
-            os.startfile(os.path.expandvars(path))
-            return {"ok": True, "msg": f"Opened folder: {path}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def open_url(self, url: str) -> Dict[str, Any]:
-        """Open a URL in the default browser."""
-        if not url.startswith("http"):
-            url = "https://" + url
-        try:
-            webbrowser.open(url)
-            return {"ok": True, "msg": f"Opened: {url}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
-
-    def open_vscode(self, path: str = ".") -> Dict[str, Any]:
-        """Open VS Code at a specific folder."""
-        try:
-            subprocess.Popen(["code", os.path.expandvars(path)])
-            return {"ok": True, "msg": f"Opened VS Code: {path}"}
-        except FileNotFoundError:
-            return {"ok": False,
-                    "error": "VS Code not found.  Install it first with /install vscode"}
-
-    # -------------------------------------------------------------- #
-    #  PROCESS MANAGEMENT                                              #
-    # -------------------------------------------------------------- #
-    def kill_app(self, name: str) -> Dict[str, Any]:
-        """Kill a process by name."""
-        key   = name.lower().strip()
-        entry = APP_DB.get(key)
-        exe   = entry[1] if entry else (name if name.endswith(".exe") else name + ".exe")
-
-        if not PSUTIL_OK:
+        def run():
             try:
-                subprocess.run(["taskkill", "/f", "/im", exe], capture_output=True)
-                return {"ok": True, "msg": f"Killed: {exe}"}
-            except Exception as e:
-                return {"ok": False, "error": str(e)}
+                from http.server import HTTPServer, BaseHTTPRequestHandler
+                import json as _json
 
-        killed = 0
-        for proc in psutil.process_iter(["name"]):
-            if proc.info["name"] and proc.info["name"].lower() == exe.lower():
-                proc.terminate()
-                killed += 1
-        if killed:
-            return {"ok": True,  "msg": f"Killed {killed} instance(s) of {exe}"}
-        return {"ok": False, "error": f"No running process named {exe}"}
+                class Handler(BaseHTTPRequestHandler):
+                    def log_message(self, *a): pass  # silence logs
 
-    def list_running(self, filter_name: str = "") -> str:
-        """List running processes, optionally filtered."""
-        if not PSUTIL_OK:
-            return "psutil not installed.  Run: pip install psutil"
-        procs = []
-        for p in psutil.process_iter(["name", "pid", "memory_info"]):
-            try:
-                name = p.info["name"] or ""
-                if filter_name.lower() in name.lower():
-                    mem_mb = p.info["memory_info"].rss // 1_048_576
-                    procs.append(f"  {name:<30} PID {p.info['pid']}   {mem_mb} MB")
-            except Exception:
-                continue
-        return "\n".join(procs[:40]) if procs else "No matching processes."
+                    def do_POST(self):
+                        length = int(self.headers.get("Content-Length", 0))
+                        body   = _json.loads(self.rfile.read(length).decode())
+                        prompt  = body.get("prompt", "")
+                        context = body.get("context", "")
 
-    # -------------------------------------------------------------- #
-    #  SYSTEM INFO                                                     #
-    # -------------------------------------------------------------- #
-    def sysinfo_full(self) -> str:
-        if not PSUTIL_OK:
-            return "psutil not installed.  Run: pip install psutil"
-        cpu  = psutil.cpu_percent(interval=1)
-        ram  = psutil.virtual_memory()
-        disk = psutil.disk_usage("C:\\")
-        lines = [
-            f"CPU usage    : {cpu}%",
-            f"RAM          : {ram.used // 1_048_576} MB used / {ram.total // 1_048_576} MB total  ({ram.percent}%)",
-            f"Disk C:      : {disk.used // 1_073_741_824:.1f} GB used / {disk.total // 1_073_741_824:.1f} GB total  ({disk.percent}%)",
-        ]
-        try:
-            import platform
-            lines.insert(0, f"OS           : {platform.system()} {platform.release()} {platform.version()}")
-        except Exception:
-            pass
-        return "\n".join(lines)
+                        full = prompt
+                        if context:
+                            full = f"Context (current file):\n```\n{context[:3000]}\n```\n\nQuestion: {prompt}"
 
-    # -------------------------------------------------------------- #
-    #  POWERSHELL                                                      #
-    # -------------------------------------------------------------- #
-    def run_powershell(self, command: str,
-                       as_admin: bool = False) -> Dict[str, Any]:
-        """Run a PowerShell command."""
-        try:
-            if as_admin:
-                cmd = ["powershell", "-Command",
-                       f"Start-Process powershell -ArgumentList '-Command {command}' -Verb RunAs"]
-            else:
-                cmd = ["powershell", "-ExecutionPolicy", "Bypass",
-                       "-Command", command]
-            result = subprocess.run(cmd, capture_output=True, text=True, timeout=60)
-            return {
-                "ok"    : result.returncode == 0,
-                "stdout": result.stdout.strip(),
-                "stderr": result.stderr.strip(),
-            }
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+                        reply = brain.chat(full)
 
-    # -------------------------------------------------------------- #
-    #  GUI AUTOMATION                                                  #
-    # -------------------------------------------------------------- #
-    def type_text(self, text: str, delay: float = 0.05) -> Dict[str, Any]:
-        """Type text at cursor position."""
-        if not PYAUTOGUI_OK:
-            return {"ok": False,
-                    "error": "pyautogui not installed.  Run: pip install pyautogui"}
-        try:
-            time.sleep(1)
-            pyautogui.typewrite(text, interval=delay)
-            return {"ok": True, "msg": f"Typed: {text[:40]}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+                        resp  = _json.dumps({"reply": reply}).encode()
+                        self.send_response(200)
+                        self.send_header("Content-Type", "application/json")
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Content-Length", len(resp))
+                        self.end_headers()
+                        self.wfile.write(resp)
 
-    def hotkey(self, *keys: str) -> Dict[str, Any]:
-        """Press a keyboard shortcut.  e.g. hotkey('ctrl','c')"""
-        if not PYAUTOGUI_OK:
-            return {"ok": False, "error": "pyautogui not installed."}
-        try:
-            pyautogui.hotkey(*keys)
-            return {"ok": True, "msg": f"Hotkey: {'+'.join(keys)}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+                    def do_OPTIONS(self):
+                        self.send_response(200)
+                        self.send_header("Access-Control-Allow-Origin", "*")
+                        self.send_header("Access-Control-Allow-Methods", "POST, OPTIONS")
+                        self.send_header("Access-Control-Allow-Headers", "Content-Type")
+                        self.end_headers()
 
-    def screenshot(self, save_path: str = "screenshot.png") -> Dict[str, Any]:
-        """Take a screenshot."""
-        if not PYAUTOGUI_OK:
-            return {"ok": False, "error": "pyautogui not installed."}
-        try:
-            img = pyautogui.screenshot()
-            img.save(save_path)
-            return {"ok": True, "msg": f"Screenshot saved: {save_path}"}
-        except Exception as e:
-            return {"ok": False, "error": str(e)}
+                server = HTTPServer(("localhost", self.SERVER_PORT), Handler)
+                VSCodeAgent._server_running = True
+                print(f"{C.CODE}  Sylvi server : http://localhost:{self.SERVER_PORT}{C.RESET}")
+                server.serve_forever()
+            except OSError as e:
+                if "Address already in use" in str(e) or "10048" in str(e):
+                    VSCodeAgent._server_running = True
+                    print(f"{C.DIM}  Server already on port {self.SERVER_PORT}{C.RESET}")
+                else:
+                    print(f"{C.ERR}  Server error: {e}{C.RESET}")
+
+        t = threading.Thread(target=run, daemon=True)
+        t.start()
+
+    def stop_server(self) -> str:
+        VSCodeAgent._server_running = False
+        return "Server stop requested."
